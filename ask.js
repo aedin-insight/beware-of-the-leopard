@@ -110,6 +110,35 @@ async function streamAnswer(prompt, model, apiKey) {
   const decoder = new TextDecoder();
   let buffer = "";
   let receivedText = false;
+  let completed = false;
+
+  function handleLine(rawLine) {
+    const line = rawLine.replace(/\r$/, "");
+    if (!line.startsWith("data:")) {
+      return;
+    }
+    const data = line.slice("data:".length).trim();
+    if (data === "[DONE]") {
+      completed = true;
+      return;
+    }
+    try {
+      const event = JSON.parse(data);
+      if (event.error?.message) {
+        fail(event.error.message);
+      }
+      const text = responseText(event.choices?.[0]?.delta?.content);
+      if (text) {
+        process.stdout.write(text);
+        receivedText = true;
+      }
+    } catch (error) {
+      if (error instanceof SyntaxError) {
+        fail("Received an invalid streaming response from OpenRouter.");
+      }
+      throw error;
+    }
+  }
 
   for await (const chunk of response.body) {
     buffer += decoder.decode(chunk, { stream: true });
@@ -117,27 +146,17 @@ async function streamAnswer(prompt, model, apiKey) {
     buffer = lines.pop();
 
     for (const rawLine of lines) {
-      const line = rawLine.replace(/\r$/, "");
-      if (!line.startsWith("data:")) {
-        continue;
-      }
-      const data = line.slice("data:".length).trim();
-      if (data === "[DONE]") {
-        continue;
-      }
-      try {
-        const event = JSON.parse(data);
-        const text = responseText(event.choices?.[0]?.delta?.content);
-        if (text) {
-          process.stdout.write(text);
-          receivedText = true;
-        }
-      } catch {
-        fail("Received an invalid streaming response from OpenRouter.");
-      }
+      handleLine(rawLine);
     }
   }
 
+  buffer += decoder.decode();
+  if (buffer) {
+    handleLine(buffer);
+  }
+  if (!completed) {
+    fail("OpenRouter ended the stream before sending a completion signal.");
+  }
   if (!receivedText) {
     fail("OpenRouter finished without returning text.");
   }
