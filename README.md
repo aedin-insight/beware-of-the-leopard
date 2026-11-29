@@ -57,6 +57,24 @@ Open an issue titled `Existing work: <your name>` with a link to something you a
 
 - OpenRouter docs: https://openrouter.ai/docs
 
+## Running the submission
+
+Node.js 18 or newer is required. From the repository directory, install the command locally:
+
+```sh
+npm install
+npm link
+```
+
+Set an OpenRouter key in your shell, then run a prompt:
+
+```sh
+export OPENROUTER_API_KEY="your-key"
+ask "Explain a binary search in one sentence."
+```
+
+PowerShell uses `$env:OPENROUTER_API_KEY = "your-key"`. Text can also be piped to the command, and `--model MODEL` selects a different OpenRouter model.
+
 ---
 
 *Aedin Insight, LLC | Albuquerque, NM | aedininsight.com*
