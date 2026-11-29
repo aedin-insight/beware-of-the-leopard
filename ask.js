@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-const DEFAULT_MODEL = "google/gemma-4-26b-a4b-it:free";
+const DEFAULT_MODEL = "nvidia/nemotron-3.5-lightning:free";
 const API_URL = "https://openrouter.ai/api/v1/chat/completions";
 
 function usage() {
@@ -125,7 +125,7 @@ async function streamAnswer(prompt, model, apiKey) {
     try {
       const event = JSON.parse(data);
       if (event.error?.message) {
-        fail(event.error.message);
+        fail(`OpenRouter stream error for ${model}: ${event.error.message}. Try another free model with --model.`);
       }
       const text = responseText(event.choices?.[0]?.delta?.content);
       if (text) {

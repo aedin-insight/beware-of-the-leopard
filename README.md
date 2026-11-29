@@ -73,7 +73,7 @@ export OPENROUTER_API_KEY="your-key"
 ask "Explain a binary search in one sentence."
 ```
 
-PowerShell uses `$env:OPENROUTER_API_KEY = "your-key"`. Text can also be piped to the command, and `--model MODEL` selects a different OpenRouter model.
+PowerShell uses `$env:OPENROUTER_API_KEY = "your-key"`. Text can also be piped to the command, and `--model MODEL` selects a different OpenRouter model. The default is `nvidia/nemotron-3.5-lightning:free`.
 
 ---
 
