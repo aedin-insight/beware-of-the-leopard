@@ -62,7 +62,6 @@ Open an issue titled `Existing work: <your name>` with a link to something you a
 Node.js 18 or newer is required. From the repository directory, install the command locally:
 
 ```sh
-npm install
 npm link
 ```
 

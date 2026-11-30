@@ -2,6 +2,9 @@
 
 const DEFAULT_MODEL = "nvidia/nemotron-3.5-lightning:free";
 const API_URL = "https://openrouter.ai/api/v1/chat/completions";
+const STREAM_TIMEOUT_MS = 30_000;
+
+class StreamTimeoutError extends Error {}
 
 function usage() {
   return `Usage: ask [--model MODEL] "PROMPT"
@@ -73,18 +76,40 @@ function responseText(content) {
 }
 
 function errorMessage(body, status) {
+  let message;
   try {
     const parsed = JSON.parse(body);
-    return parsed.error?.message ?? parsed.message ?? `OpenRouter returned HTTP ${status}.`;
+    message = parsed.error?.message ?? parsed.message ?? `OpenRouter returned HTTP ${status}.`;
   } catch {
-    return body || `OpenRouter returned HTTP ${status}.`;
+    message = body || `OpenRouter returned HTTP ${status}.`;
   }
+  if (status === 429) {
+    return `${message} Try another free model with --model.`;
+  }
+  return message;
 }
 
 async function streamAnswer(prompt, model, apiKey) {
+  const controller = new AbortController();
+
+  async function withTimeout(operation) {
+    let timeoutId;
+    const timeout = new Promise((_, reject) => {
+      timeoutId = setTimeout(() => {
+        controller.abort();
+        reject(new StreamTimeoutError());
+      }, STREAM_TIMEOUT_MS);
+    });
+    try {
+      return await Promise.race([operation, timeout]);
+    } finally {
+      clearTimeout(timeoutId);
+    }
+  }
+
   let response;
   try {
-    response = await fetch(API_URL, {
+    response = await withTimeout(fetch(API_URL, {
       method: "POST",
       headers: {
         Authorization: `Bearer ${apiKey}`,
@@ -94,9 +119,13 @@ async function streamAnswer(prompt, model, apiKey) {
         model,
         messages: [{ role: "user", content: prompt }],
         stream: true
-      })
-    });
+      }),
+      signal: controller.signal
+    }));
   } catch (error) {
+    if (error instanceof StreamTimeoutError) {
+      fail("OpenRouter did not send data for 30 seconds.");
+    }
     fail(`Could not reach OpenRouter: ${error.message}`);
   }
 
@@ -108,6 +137,7 @@ async function streamAnswer(prompt, model, apiKey) {
   }
 
   const decoder = new TextDecoder();
+  const reader = response.body.getReader();
   let buffer = "";
   let receivedText = false;
   let completed = false;
@@ -124,8 +154,9 @@ async function streamAnswer(prompt, model, apiKey) {
     }
     try {
       const event = JSON.parse(data);
-      if (event.error?.message) {
-        fail(`OpenRouter stream error for ${model}: ${event.error.message}. Try another free model with --model.`);
+      const streamedError = typeof event.error === "string" ? event.error : event.error?.message;
+      if (streamedError) {
+        fail(`OpenRouter stream error for ${model}: ${streamedError}. Try another free model with --model.`);
       }
       const text = responseText(event.choices?.[0]?.delta?.content);
       if (text) {
@@ -140,14 +171,31 @@ async function streamAnswer(prompt, model, apiKey) {
     }
   }
 
-  for await (const chunk of response.body) {
-    buffer += decoder.decode(chunk, { stream: true });
-    const lines = buffer.split("\n");
-    buffer = lines.pop();
+  try {
+    while (true) {
+      const { done, value } = await withTimeout(reader.read());
+      if (done) {
+        break;
+      }
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split("\n");
+      buffer = lines.pop();
 
-    for (const rawLine of lines) {
-      handleLine(rawLine);
+      for (const rawLine of lines) {
+        handleLine(rawLine);
+      }
     }
+  } catch (error) {
+    if (error instanceof StreamTimeoutError) {
+      try {
+        await reader.cancel();
+      } finally {
+        fail("OpenRouter did not send data for 30 seconds.");
+      }
+    }
+    throw error;
+  } finally {
+    reader.releaseLock();
   }
 
   buffer += decoder.decode();
@@ -165,6 +213,12 @@ async function streamAnswer(prompt, model, apiKey) {
 
 async function main() {
   const { model, prompt: argumentPrompt } = parseArguments(process.argv.slice(2));
+  if (!argumentPrompt && process.stdin.isTTY) {
+    process.stderr.write(`${usage()}\n`);
+    process.exitCode = 2;
+    return;
+  }
+
   const prompt = argumentPrompt || await readStandardInput();
   if (!prompt) {
     fail("Provide a prompt as an argument or through standard input.");
@@ -172,7 +226,7 @@ async function main() {
 
   const apiKey = process.env.OPENROUTER_API_KEY;
   if (!apiKey) {
-    fail("OPENROUTER_API_KEY is not set.");
+    fail("OPENROUTER_API_KEY is not set. Create a key at https://openrouter.ai/keys and set it in your shell.");
   }
 
   await streamAnswer(prompt, model, apiKey);
