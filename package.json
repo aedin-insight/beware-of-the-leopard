@@ -1,0 +1,12 @@
+{
+  "name": "openrouter-ask",
+  "version": "1.0.0",
+  "private": true,
+  "description": "A small streaming OpenRouter command-line client",
+  "bin": {
+    "ask": "ask.js"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
