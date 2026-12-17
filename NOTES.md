@@ -1,0 +1,7 @@
+- Python 3.10+ with no dependencies. Put `ask` on PATH and set `OPENROUTER_API_KEY` in the environment.
+- Run `ask "Explain a left join"` or `echo "Reply in Spanish" | ./ask --model google/gemma-4-26b-a4b-it:free`.
+- Windows works with `python ask "your prompt"`. Use stdin for sensitive prompts to avoid shell history.
+- Assumes OpenRouter text deltas and a final [DONE]. Streaming means a failure can leave partial stdout. Check the exit code.
+- I left out automatic retries because replaying a partial response can duplicate output and incur charges.
+- Test with `python -m unittest`. The tests use simulated streams, so they don't need a key.
+- One design question for production is whether downstream scripts need to distinguish rate limits from other failures.
