@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import sys
+import time
 from http.client import HTTPException
 from urllib.error import HTTPError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -31,8 +32,15 @@ def events(lines):
 
 
 def stream(lines, output):
+    deadline = time.monotonic() + 300
     emitted = False
-    for data in events(lines):
+    def bounded():
+        for line in lines:
+            if time.monotonic() > deadline:
+                raise TimeoutError
+            yield line
+
+    for data in events(bounded()):
         if data.strip() == "[DONE]":
             if not emitted:
                 raise ValueError("empty reply")
@@ -41,7 +49,7 @@ def stream(lines, output):
         if "error" in chunk:
             raise RuntimeError("provider failed during generation")
         for choice in chunk.get("choices", []):
-            if choice.get("error") or choice.get("finish_reason") in ("error", "content_filter", "length"):
+            if choice.get("error") or choice.get("finish_reason") in ("error", "content_filter"):
                 raise RuntimeError("provider stopped early")
             text = choice.get("delta", {}).get("content")
             if text:
@@ -51,10 +59,15 @@ def stream(lines, output):
                     output.write(safe)
                     output.flush()
                     emitted = True
+            if choice.get("finish_reason") == "length":
+                raise RuntimeError("reply reached the token limit")
     raise ValueError("truncated stream")
 
 
 def main():
+    for pipe in (sys.stdin, sys.stdout):
+        if not pipe.isatty() and hasattr(pipe, "reconfigure"):
+            pipe.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", default="google/gemma-4-26b-a4b-it:free")
     parser.add_argument("prompt", nargs="?")
@@ -83,7 +96,7 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         sys.exit(130)
     except HTTPError as exc:
-        hint = {401: "check OPENROUTER_API_KEY", 429: "rate limited, try later", 404: "check --model"}
+        hint = {400: "check the model and prompt", 401: "check OPENROUTER_API_KEY", 429: "rate limited, try later", 404: "check --model"}
         sys.exit(f"ask: HTTP {exc.code} ({hint.get(exc.code, 'request failed')})")
     except RuntimeError as exc:
         sys.exit(f"ask: {exc}")
