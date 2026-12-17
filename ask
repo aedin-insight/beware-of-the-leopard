@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+"""Stream one OpenRouter reply. Python 3.10+, standard library only."""
+import argparse
+import json
+import os
+import sys
+import time
+from http.client import HTTPException
+from urllib.error import HTTPError
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+URL = "https://openrouter.ai/api/v1/chat/completions"
+
+
+class NoRedirect(HTTPRedirectHandler):
+    # Never forward the bearer token or the prompt to another origin.
+    def redirect_request(self, *args):
+        return None
+
+
+def events(lines):
+    data = []
+    for line in lines:
+        line = line.decode("utf-8").rstrip("\r\n")
+        if line.startswith("data:"):
+            data.append(line[5:].removeprefix(" "))
+        elif not line and data:
+            yield "\n".join(data)
+            data.clear()
+    if data:
+        yield "\n".join(data)
+
+
+def stream(lines, output):
+    deadline = time.monotonic() + 300
+    emitted = False
+    def bounded():
+        for line in lines:
+            if time.monotonic() > deadline:
+                raise TimeoutError
+            yield line
+
+    for data in events(bounded()):
+        if data.strip() == "[DONE]":
+            if not emitted:
+                raise ValueError("empty reply")
+            return
+        chunk = json.loads(data)
+        if "error" in chunk:
+            raise RuntimeError("provider failed during generation")
+        for choice in chunk.get("choices", []):
+            if choice.get("error") or choice.get("finish_reason") in ("error", "content_filter"):
+                raise RuntimeError("provider stopped early")
+            text = choice.get("delta", {}).get("content")
+            if text:
+                # Strip terminal controls while preserving Unicode and line breaks.
+                safe = "".join(c for c in text if c in "\n\t" or c >= " " and not "\x7f" <= c <= "\x9f")
+                if safe:
+                    output.write(safe)
+                    output.flush()
+                    emitted = True
+            if choice.get("finish_reason") == "length":
+                raise RuntimeError("reply reached the token limit")
+    raise ValueError("truncated stream")
+
+
+def main():
+    for pipe in (sys.stdin, sys.stdout):
+        if not pipe.isatty() and hasattr(pipe, "reconfigure"):
+            pipe.reconfigure(encoding="utf-8")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model", default="google/gemma-4-26b-a4b-it:free")
+    parser.add_argument("prompt", nargs="?")
+    args = parser.parse_args()
+    if args.prompt is None and sys.stdin.isatty():
+        parser.error("provide a quoted prompt or pipe text on stdin")
+    prompt = args.prompt if args.prompt is not None else sys.stdin.read()
+    if not prompt.strip() or not args.model.strip():
+        parser.error("prompt and model must contain text")
+    key = os.getenv("OPENROUTER_API_KEY", "").strip()
+    if not key:
+        parser.error("set OPENROUTER_API_KEY in your environment")
+    body = {"model": args.model, "stream": True, "messages": [{"role": "user", "content": prompt}]}
+    request = Request(URL, json.dumps(body).encode(), {
+        "Authorization": "Bearer " + key, "Content-Type": "application/json", "Accept": "text/event-stream"
+    })
+    with build_opener(NoRedirect).open(request, timeout=45) as response:
+        stream(response, sys.stdout)
+    if sys.stdout.isatty():
+        print()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except HTTPError as exc:
+        hint = {400: "check the model and prompt", 401: "check OPENROUTER_API_KEY", 429: "rate limited, try later", 404: "check --model"}
+        sys.exit(f"ask: HTTP {exc.code} ({hint.get(exc.code, 'request failed')})")
+    except RuntimeError as exc:
+        sys.exit(f"ask: {exc}")
+    except (ValueError, TypeError, AttributeError, KeyError):
+        sys.exit("ask: invalid, empty or incomplete response")
+    except (OSError, HTTPException):
+        sys.exit("ask: connection or I/O failed, output may be incomplete")
