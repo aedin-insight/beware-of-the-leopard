@@ -1,0 +1,10 @@
+- **Built:** `ask`, one Python 3 file with no dependencies, plus a one-line `ask.cmd` so `ask "prompt"` works on Windows. Setup: set `OPENROUTER_API_KEY` and put this folder on PATH.
+- **Failures:** one-line message on stderr (`--debug` adds the traceback); exit 1 for a failed or incomplete reply, 2 for usage. Errors inside a 200 stream, early disconnects and token-limit cut-offs all count as failures. Partial text stays on stdout, so check the exit code.
+- **Timeout:** 90 seconds without model data, not total time. Free models can queue before the first token; keep-alive comments do not count as data.
+- **Secrets:** the key comes only from the environment, is never printed, and is not forwarded on redirects.
+- **Cut:** retries and model fallback (the caller should decide, and a retry can repeat text already piped onward), system prompts, config, history.
+- **Assumed:** one-shot prompts; an argument wins over stdin; the default free model may be retired, so `--model` is the way out.
+- **Tested:** `python -m unittest` runs offline against a fake server. Also run live: argument, stdin, 400, 401 and a real 429.
+- **AI:** written with Claude Code, after reading the public PR feedback here.
+- **Time:** about 40 minutes in total: 20 reading the challenge and public PRs on Dec 24, and 20 from clone to PR on Dec 27.
+- **Would ask:** should scripts get a separate exit code for retryable failures such as 429?

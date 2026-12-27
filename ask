@@ -1,0 +1,180 @@
+#!/usr/bin/env python3
+"""Send a prompt to a language model through OpenRouter and stream the reply."""
+
+import argparse
+import http.client
+import json
+import os
+import signal
+import sys
+import time
+import traceback
+import urllib.error
+import urllib.request
+
+URL = "https://openrouter.ai/api/v1/chat/completions"
+DEFAULT_MODEL = "nvidia/nemotron-3.5-lightning:free"
+IDLE_TIMEOUT = 90  # seconds without model data; free models can queue before the first token
+
+HINTS = {
+    401: "Check OPENROUTER_API_KEY, or create a key at https://openrouter.ai/keys",
+    402: "This model needs credit. Pick a ':free' one with --model.",
+    404: "Try another model with --model. List: https://openrouter.ai/models",
+    429: "Rate limited. Wait and retry, or try another model with --model.",
+}
+
+
+class AskError(Exception):
+    """A failure to show the user as one line."""
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(
+        prog="ask",
+        allow_abbrev=False,
+        description=__doc__,
+        epilog="The API key is read from OPENROUTER_API_KEY. "
+        "Exit status: 0 complete reply, 1 failure, 2 usage error.",
+    )
+    parser.add_argument("prompt", nargs="*", help="prompt text; read from stdin if omitted")
+    parser.add_argument("--model", default=DEFAULT_MODEL, help="model ID (default: %(default)s)")
+    parser.add_argument("--debug", action="store_true", help="print the full traceback on failure")
+    args = parser.parse_args()
+
+    prompt = " ".join(args.prompt)
+    if not args.prompt and sys.stdin and not sys.stdin.isatty():
+        prompt = sys.stdin.buffer.read().decode("utf-8-sig", errors="replace")
+    if not prompt.strip():
+        parser.error('no prompt. Try: ask "your prompt"')
+    if not args.model.strip():
+        parser.error("--model needs a model ID")
+    return prompt, args.model, args.debug
+
+
+def read_key():
+    key = os.environ.get("OPENROUTER_API_KEY", "").strip()
+    if not key:
+        raise AskError(
+            "OPENROUTER_API_KEY is not set. Create a free key at https://openrouter.ai/keys"
+        )
+    # http.client quotes a malformed header in its exception, which would print the key.
+    if not (key.isascii() and key.isprintable()):
+        raise AskError("OPENROUTER_API_KEY contains invalid characters. Copy it again.")
+    return key
+
+
+def with_hint(message, code):
+    hint = HINTS.get(code)
+    return f"{message}\n     {hint}" if hint else message
+
+
+def open_stream(prompt, model, key):
+    body = {"model": model, "messages": [{"role": "user", "content": prompt}], "stream": True}
+    request = urllib.request.Request(
+        URL, json.dumps(body).encode(), {"Content-Type": "application/json"}
+    )
+    # Unredirected: the key is never forwarded if the server sends us elsewhere.
+    request.add_unredirected_header("Authorization", f"Bearer {key}")
+    try:
+        return urllib.request.urlopen(request, timeout=IDLE_TIMEOUT)
+    except urllib.error.HTTPError as err:
+        try:
+            detail = json.loads(err.read())["error"]["message"]
+        except (ValueError, KeyError, TypeError, OSError, http.client.HTTPException):
+            detail = err.reason
+        raise AskError(with_hint(f"OpenRouter returned {err.code}: {detail}", err.code)) from err
+
+
+def read_reply(response):
+    """Yield text as it arrives. Raise AskError unless the reply is complete."""
+    finish = None
+    got_text = False
+    last_data = time.monotonic()
+    for raw in response:
+        line = raw.decode("utf-8", errors="replace").strip()
+        if not line.startswith("data:"):
+            # Keep-alive comments reset the socket timeout, so check the clock as well.
+            if time.monotonic() - last_data > IDLE_TIMEOUT:
+                raise TimeoutError
+            continue
+        last_data = time.monotonic()
+        data = line[5:].strip()
+        if data == "[DONE]":
+            finish = finish or "stop"
+            break
+        try:
+            event = json.loads(data)
+            error = event.get("error")
+            choice = (event.get("choices") or [{}])[0]
+            text = (choice.get("delta") or {}).get("content")
+            finish = choice.get("finish_reason") or finish
+        except (ValueError, AttributeError, TypeError, KeyError, IndexError) as err:
+            raise AskError("OpenRouter sent a response this tool could not read") from err
+        if isinstance(text, str) and text:
+            got_text = True
+            yield text
+        if error:
+            error = error if isinstance(error, dict) else {"message": error}
+            message = f"the model failed mid-reply: {error.get('message', 'unknown error')}"
+            raise AskError(with_hint(message, error.get("code")))
+
+    if finish is None:
+        raise AskError("the connection closed before the reply was complete")
+    if finish == "length":
+        raise AskError("the reply was cut off at the model's token limit")
+    if finish in ("content_filter", "error"):
+        raise AskError(f"the model stopped early ({finish})")
+    if not got_text:
+        raise AskError("the model returned no text. Try again, or use another --model.")
+
+
+def write(text):
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError:  # The reader went away, as in `ask ... | head`.
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        sys.exit(1)
+
+
+def describe(err):
+    if isinstance(err, AskError):
+        return str(err)
+    if isinstance(err, TimeoutError):
+        return f"no data from the model for {IDLE_TIMEOUT} seconds. Try another --model."
+    reason = getattr(err, "reason", None) or err
+    if isinstance(reason, TimeoutError):
+        return "timed out connecting to OpenRouter"
+    return f"network error: {reason}"
+
+
+def main():
+    # Let Ctrl-C end the process at once, even while blocked on the network.
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(errors="replace")
+
+    prompt, model, debug = parse_args()
+    last = "\n"
+    problem = trace = None
+    try:
+        with open_stream(prompt, model, read_key()) as response:
+            for text in read_reply(response):
+                write(text)
+                last = text
+    except (AskError, OSError, http.client.HTTPException) as err:
+        problem = describe(err)
+        trace = traceback.format_exc()
+
+    if not last.endswith("\n"):
+        write("\n")
+    if problem:
+        if debug:
+            print(trace, file=sys.stderr)
+        print(f"ask: {problem}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
